@@ -1,0 +1,47 @@
+# pretty diff
+
+View a git diff in your browser, laid out like the "Files changed" tab of a GitHub pull request.
+
+It is a single Python file with no dependencies. The page is served from `127.0.0.1` at a private URL,
+and nothing leaves your machine.
+
+## Install
+
+```bash
+git clone <this repository> pretty-diff
+ln -s "$PWD/pretty-diff/pdiff" ~/.local/bin/pdiff
+```
+
+You need Python 3, git and a recent browser. Tested on Linux with Python 3.12 and git 2.43.
+
+## Usage
+
+| Command | Shows |
+|---|---|
+| `pdiff` | Uncommitted changes (staged, unstaged and untracked) |
+| `pdiff main` | What a PR of the current branch into `main` would show |
+| `pdiff main my-branch` | The same, for another branch |
+| `pdiff v1..v2` | Two revisions compared directly, without a merge base |
+| `pdiff --staged` | Staged changes only |
+| `pdiff -c HEAD~2` | A single commit |
+| `pdiff main -- src/` | Any of the above, limited to some paths |
+
+Reload the page to refresh the diff. Press Ctrl+C in the terminal to stop. See `pdiff --help` for all options.
+
+## Features
+
+- Unified and split views, with syntax highlighting and changed words marked
+- File tree with a filter (press `t`)
+- "Viewed" checkboxes, remembered between runs and reset when the file changes
+- Expandable context around each change
+- "Hide whitespace" option
+- Before/after view for images
+- Light and dark themes
+
+Layout choices and viewed files are stored in `~/.local/state/pretty-diff/state.json`.
+
+## Limits
+
+- Comparing against a base branch only includes commits, like a real PR. Use plain `pdiff` for uncommitted work.
+- It is a viewer: there are no review comments.
+- Syntax highlighting is regex-based, so unusual code may be coloured slightly wrong.

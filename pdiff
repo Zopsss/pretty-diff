@@ -1,0 +1,1193 @@
+#!/usr/bin/env python3
+"""pretty diff - view a git diff in the browser, laid out like GitHub's "Files changed" tab.
+
+  pdiff                     uncommitted changes (staged, unstaged and untracked) vs HEAD
+  pdiff master              what a PR of the current branch into master would show
+  pdiff master my-branch    same, for another branch (also: master...my-branch)
+  pdiff v1..v2              direct comparison of two revisions, no merge base
+  pdiff --staged            only what is staged
+  pdiff -c HEAD~2           a single commit
+  pdiff master -- addons/sale   limit any of the above to some paths
+
+The page is served from 127.0.0.1 until you press Ctrl+C. Reload it to refresh the diff.
+"""
+import argparse
+import bisect
+import difflib
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+LARGE_ROWS = 1500              # changed lines above which a file waits for "Load diff"
+LARGE_BYTES = 500_000
+MAX_CONTENT = 5_000_000        # bigger files get no highlighting nor context expansion
+MAX_HIGHLIGHT = 1_500_000
+IMAGE_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/x-icon',
+               'image/vnd.microsoft.icon', 'image/bmp', 'image/avif'}
+
+
+class PrettyDiffError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- git
+
+def git(*args, check=True):
+    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'LC_ALL': 'C'}
+    proc = subprocess.run(['git', '-c', 'core.quotePath=false', *args],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if proc.returncode and check:
+        raise PrettyDiffError(proc.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
+    return proc.stdout if not proc.returncode else None
+
+
+def git_str(*args, check=True):
+    out = git(*args, check=check)
+    return None if out is None else out.decode(errors='replace').strip()
+
+
+def resolve(rev):
+    """Commit sha of `rev`, or None."""
+    return git_str('rev-parse', '--verify', '--quiet', '--end-of-options', rev + '^{commit}', check=False)
+
+
+def must_resolve(rev):
+    sha = resolve(rev)
+    if not sha:
+        raise PrettyDiffError(f'unknown revision: {rev}')
+    return sha
+
+
+def empty_tree():
+    return git_str('hash-object', '-t', 'tree', '/dev/null')
+
+
+def merge_base(a, b, names):
+    base = git_str('merge-base', a, b, check=False)
+    if not base:
+        raise PrettyDiffError(f'{names[0]} and {names[1]} have no common history (try {names[0]}..{names[1]})')
+    return base
+
+
+def c_quote(prefix, path):
+    """Quote a path the way git does in patch headers."""
+    special = {7: b'\\a', 8: b'\\b', 9: b'\\t', 10: b'\\n', 11: b'\\v', 12: b'\\f', 13: b'\\r',
+               34: b'\\"', 92: b'\\\\'}
+    out = b''.join(special.get(c) or (b'\\%03o' % c if c < 32 or c == 127 else bytes([c])) for c in path)
+    return prefix + path if out == path else b'"' + prefix + out + b'"'
+
+
+# ------------------------------------------------------------- what to compare
+
+class Target:
+    """What the command line asked for. Re-evaluated on every page load."""
+
+    def __init__(self, opts):
+        self.opts = opts
+        self.paths = list(opts.paths)
+
+    def endpoints(self):
+        """-> dict(args, base, head, note, commits, worktree)"""
+        o, revs = self.opts, self.opts.revs
+        branch = git_str('symbolic-ref', '--short', '-q', 'HEAD', check=False)
+        head_name = branch or (git_str('rev-parse', '--short', 'HEAD', check=False) or 'HEAD')
+        if o.commit:
+            sha = must_resolve(o.commit)
+            parent = resolve(sha + '^') or empty_tree()
+            subject = git_str('log', '-1', '--format=%s', sha)
+            return dict(args=[parent, sha], base='parent', head=sha[:10], note=subject, worktree=False)
+        if not revs:
+            head = resolve('HEAD') or empty_tree()
+            if o.staged:
+                return dict(args=['--cached', head], base=head_name, head='index', note='Staged changes', worktree=False)
+            return dict(args=[head], base=head_name, head='working tree', note='Uncommitted changes', worktree=True)
+        if len(revs) == 1 and '..' in revs[0]:
+            dots = '...' if '...' in revs[0] else '..'
+            a, b = (side or 'HEAD' for side in revs[0].split(dots, 1))
+        else:
+            dots = '...'
+            a, b = revs[0], revs[1] if len(revs) > 1 else 'HEAD'
+        sha_a, sha_b = must_resolve(a), must_resolve(b)
+        start = merge_base(sha_a, sha_b, (a, b)) if dots == '...' else sha_a
+        count = int(git_str('rev-list', '--count', f'{start}..{sha_b}'))
+        note = f'{count} commit{"" if count == 1 else "s"}'
+        return dict(args=[start, sha_b], base=a, head=head_name if b == 'HEAD' else b, note=note, worktree=False)
+
+
+# ------------------------------------------------------------------ diff model
+
+class File:
+    def __init__(self, status, old_path, path, old_mode='', new_mode='', old_oid='', new_oid=''):
+        self.status = status            # A M D R C T, or ? for untracked
+        self.old_path, self.path = old_path, path       # bytes
+        self.old_mode, self.new_mode = old_mode, new_mode
+        self.old_oid, self.new_oid = old_oid, new_oid
+        self.binary = False
+        self.hunks = []                 # [old, old_len, new, new_len, section, rows]
+        self.worktree_data = None       # content, when the new side is not a git object
+        self.stamp = ''
+        self._lines = {}
+        self.lock = threading.Lock()
+
+    def data(self, side):
+        oid, mode = (self.old_oid, self.old_mode) if side == 'old' else (self.new_oid, self.new_mode)
+        if side == 'new' and self.worktree_data is not None:
+            return self.worktree_data
+        if not oid.strip('0') or mode == '160000':
+            return None
+        size = git_str('cat-file', '-s', oid, check=False)
+        if not size or int(size) > MAX_CONTENT:
+            return None
+        return git('cat-file', 'blob', oid, check=False)
+
+    def lines(self, side):
+        """Highlighted content: list of (text, tokens), or None when unavailable."""
+        with self.lock:
+            if side not in self._lines:
+                data = None if self.binary else self.data(side)
+                path = self.old_path if side == 'old' else self.path
+                self._lines[side] = None if data is None else highlight(data, path)
+            return self._lines[side]
+
+    @property
+    def counts(self):
+        kinds = [row[0] for hunk in self.hunks for row in hunk[5]]
+        return kinds.count('+'), kinds.count('-')
+
+    def key(self):
+        ident = b'\0'.join([self.path, self.old_oid.encode(), (self.stamp or self.new_oid).encode(),
+                            self.new_mode.encode()])
+        return hashlib.sha1(ident).hexdigest()
+
+    def summary(self, index):
+        adds, dels = self.counts
+        size = sum(len(row[3]) for hunk in self.hunks for row in hunk[5])
+        return {
+            'i': index, 'path': show(self.path), 'old': show(self.old_path), 'status': self.status,
+            'adds': adds, 'dels': dels, 'binary': self.binary, 'key': self.key(),
+            'rows': sum(len(hunk[5]) for hunk in self.hunks),
+            'mode': [self.old_mode, self.new_mode],
+            'image': self.binary and mimetypes.guess_type(show(self.path))[0] in IMAGE_TYPES,
+            'large': adds + dels > LARGE_ROWS or size > LARGE_BYTES,
+        }
+
+    def detail(self):
+        old, new = self.lines('old'), self.lines('new')
+        hunks = []
+        for o, ol, n, nl, section, rows in self.hunks:
+            marks = word_marks(rows)
+            out = []
+            for idx, (kind, ro, rn, text, no_newline) in enumerate(rows):
+                source, number = (old, ro) if kind == '-' else (new, rn)
+                tokens = []
+                if source and number <= len(source) and source[number - 1][0] == text:
+                    tokens = source[number - 1][1]
+                out.append([kind, ro, rn, render(text, tokens, marks.get(idx)), no_newline])
+            hunks.append({'o': o, 'ol': ol, 'n': n, 'nl': nl, 's': section, 'rows': out})
+        return {'hunks': hunks, 'total': len(new) if new is not None else None}
+
+    def context(self, first, last):
+        lines = self.lines('new') or []
+        return [render(text, tokens) for text, tokens in lines[max(first, 1) - 1:last]]
+
+
+def show(path):
+    return path.decode('utf-8', 'replace')
+
+
+def parse_raw(data):
+    """Parse the `--raw -z` prefix. -> (files, offset of the patch)"""
+    files, pos = [], 0
+    while data[pos:pos + 1] == b':':
+        end = data.index(b'\0', pos)
+        old_mode, new_mode, old_oid, new_oid, status = data[pos + 1:end].decode().split(' ')
+        pos = end + 1
+        names = []
+        for _ in range(2 if status[0] in 'RC' else 1):
+            end = data.index(b'\0', pos)
+            names.append(data[pos:end])
+            pos = end + 1
+        files.append(File(status[0], names[0], names[-1], old_mode, new_mode, old_oid, new_oid))
+    while data[pos:pos + 1] in (b'\0', b'\n'):
+        pos += 1
+    return files, pos
+
+
+HUNK = re.compile(rb'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)')
+
+
+def parse_patch(patch):
+    """-> list of (header line, is binary, hunks)"""
+    chunks, hunks = [], None
+    lines = patch.split(b'\n')
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if line.startswith(b'diff --git '):
+            hunks = []
+            chunks.append([line, False, hunks])
+        elif chunks and line.startswith(b'Binary files '):
+            chunks[-1][1] = True
+        elif chunks and (match := HUNK.match(line)):
+            o, ol, n, nl = (int(g) if g is not None else 1 for g in match.groups()[:4])
+            # git points at the line *before* an empty range; point at the next one instead
+            o, n = o + (not ol), n + (not nl)
+            rows, left_old, left_new, co, cn = [], ol, nl, o, n
+            while i < len(lines) and (left_old or left_new or lines[i].startswith(b'\\')):
+                raw = lines[i]
+                i += 1
+                if raw.startswith(b'\\'):
+                    rows[-1][4] = True
+                    continue
+                kind, text = chr(raw[0]) if raw else ' ', clean(raw[1:])
+                is_old, is_new = kind != '+', kind != '-'
+                rows.append([kind, co if is_old else None, cn if is_new else None, text, False])
+                co, left_old = co + is_old, left_old - is_old
+                cn, left_new = cn + is_new, left_new - is_new
+            hunks.append([o, ol, n, nl, show(match.group(5)), rows])
+    return chunks
+
+
+def clean(raw):
+    return raw.decode('utf-8', 'replace').rstrip('\r')
+
+
+def split_lines(data):
+    lines = data.split(b'\n')
+    if lines[-1] == b'':
+        lines.pop()
+    return [clean(line) for line in lines]
+
+
+def read_worktree(root, path):
+    """-> (content or None, stamp identifying this version of the file)"""
+    full = os.path.join(os.fsencode(root), path)
+    try:
+        if os.path.islink(full):
+            data = os.readlink(full)
+        elif not os.path.isfile(full):
+            return None, 'special'
+        else:
+            stat = os.stat(full)
+            if stat.st_size > MAX_CONTENT:
+                return None, f'{stat.st_size}-{stat.st_mtime_ns}'
+            with open(full, 'rb') as handle:
+                data = handle.read()
+    except OSError:
+        return None, 'unreadable'
+    return data, hashlib.sha1(data).hexdigest()
+
+
+class Snapshot:
+    def __init__(self, target, ignore_ws=False):
+        self.id = secrets.token_hex(6)
+        self.root = git_str('rev-parse', '--show-toplevel')
+        self.ignore_ws = ignore_ws
+        self.ends = ends = target.endpoints()
+        cmd = ['diff', '--raw', '-z', '--no-abbrev', '-p', '-U3', '--inter-hunk-context=0', '-M', '--no-color',
+               '--no-ext-diff', '--no-textconv', '--no-relative', '--submodule=short', '--src-prefix=a/',
+               '--dst-prefix=b/']
+        if ignore_ws:
+            cmd.append('-w')
+        data = git(*cmd, *ends['args'], '--', *target.paths)
+        files, offset = parse_raw(data)
+        chunks = parse_patch(data[offset:])
+        pos = 0
+        self.files = []
+        for file in files:
+            if file.status == 'U':      # conflicts also get a regular entry
+                continue
+            header = b'diff --git ' + c_quote(b'a/', file.old_path) + b' ' + c_quote(b'b/', file.path)
+            # a file <-> symlink change is emitted as a deletion followed by an addition
+            for _ in range(2 if file.status == 'T' else 1):
+                if pos < len(chunks) and chunks[pos][0] == header:
+                    file.binary |= chunks[pos][1]
+                    file.hunks += chunks[pos][2]
+                    pos += 1
+            if ends['worktree'] and file.status != 'D' and not file.new_oid.strip('0') and file.new_mode != '160000':
+                file.worktree_data, file.stamp = read_worktree(self.root, file.path)
+            self.files.append(file)
+        if ends['worktree'] and not target.opts.no_untracked:
+            self.add_untracked(target.paths)
+        self.files.sort(key=lambda f: tree_order(f.path))
+
+    def add_untracked(self, paths):
+        names = git('ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', *(paths or [':/']))
+        for path in names.split(b'\0'):
+            if not path or path.endswith(b'/'):
+                continue
+            file = File('?', path, path, '000000', '100644', '0' * 40, '0' * 40)
+            file.worktree_data, file.stamp = read_worktree(self.root, path)
+            data = file.worktree_data
+            if data is None or b'\0' in data[:8000]:
+                file.binary = True
+            elif data:
+                lines = split_lines(data)
+                rows = [['+', None, n, text, False] for n, text in enumerate(lines, 1)]
+                rows[-1][4] = not data.endswith(b'\n')
+                file.hunks = [[1, 0, 1, len(rows), '', rows]]
+            self.files.append(file)
+
+    def summary(self, viewed):
+        files = [file.summary(i) for i, file in enumerate(self.files)]
+        for file in files:
+            file['viewed'] = file['key'] in viewed
+        ends = self.ends
+        return {'id': self.id, 'repo': os.path.basename(self.root), 'base': ends['base'], 'head': ends['head'],
+                'note': ends['note'], 'ws': self.ignore_ws, 'files': files}
+
+
+def tree_order(path):
+    """Folders before files at each level, like GitHub's file tree."""
+    *folders, name = path.split(b'/')
+    return [(0, folder) for folder in folders] + [(1, name)]
+
+
+# ------------------------------------------------------------------- word diff
+
+WORDS = re.compile(r'\w+|\s+|[^\w\s]')
+
+
+def word_marks(rows):
+    """Row index -> changed character ranges, for deletions paired with additions."""
+    marks, i = {}, 0
+    while i < len(rows):
+        dels = adds = i
+        while dels < len(rows) and rows[dels][0] == '-':
+            dels += 1
+        adds = dels
+        while adds < len(rows) and rows[adds][0] == '+':
+            adds += 1
+        for a, b in zip(range(i, dels), range(dels, adds)):
+            marks[a], marks[b] = changed_ranges(rows[a][3], rows[b][3])
+        i = max(adds, i + 1)
+    return marks
+
+
+def changed_ranges(a, b):
+    if a == b or len(a) > 1000 or len(b) > 1000:
+        return [], []
+    ta, tb = WORDS.findall(a), WORDS.findall(b)
+    matcher = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
+    blocks = matcher.get_matching_blocks()
+    same = sum(len(w.strip()) for block in blocks for w in ta[block.a:block.a + block.size])
+    if same * 2 < max(len(a.strip()), len(b.strip())) * 0.8:    # unrelated lines: marks would be noise
+        return [], []
+
+    def ranges(text, tokens, side):
+        offsets = [0]
+        for token in tokens:
+            offsets.append(offsets[-1] + len(token))
+        out = []
+        for op in matcher.get_opcodes():
+            start, end = (op[1], op[2]) if side == 'a' else (op[3], op[4])
+            if op[0] == 'equal' or start == end:
+                continue
+            start, end = offsets[start], offsets[end]
+            if out and not text[out[-1][1]:start].strip():
+                out[-1][1] = end
+            else:
+                out.append([start, end])
+        return out
+    return ranges(a, ta, 'a'), ranges(b, tb, 'b')
+
+
+# --------------------------------------------------------- syntax highlighting
+# Small regex tokenizers. Group names are the CSS classes:
+# c comment, s string, k keyword, n constant, f function/class name, t tag, v variable
+
+def words(text):
+    return r'\b(?:' + '|'.join(text.split()) + r')\b'
+
+
+NUM = r'\b(?:0[xXbBoO][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)\w*\b'
+DQ, SQ = r'"(?:\\.|[^"\\\n])*"?', r"'(?:\\.|[^'\\\n])*'?"
+BLOCK = r'/\*[\s\S]*?(?:\*/|\Z)'
+CALL = r'\b[A-Za-z_$][\w$]*(?=\()'
+
+
+def rules(*pairs, flags=0):
+    # the same class may come several times: suffix the group names to keep them unique
+    return re.compile('|'.join(f'(?P<{cls}{i}>{rx})' for i, (cls, rx) in enumerate(pairs)), flags)
+
+
+def c_like(keywords, constants, *extra):
+    return rules(('c', BLOCK + r'|//[^\n]*'), *extra, ('s', DQ + '|' + SQ),
+                 ('f', r'(?:(?<=\bclass )|(?<=\bfunction )|(?<=\bfunc )|(?<=\bfn )|(?<=\bstruct )|(?<=\binterface )|(?<=\benum ))[A-Za-z_$][\w$]*'),
+                 ('k', words(keywords)), ('n', words(constants)), ('n', NUM), ('f', CALL))
+
+
+PYTHON = rules(
+    ('c', r'#[^\n]*'),
+    ('s', r'\b[rRbBuUfF]{0,2}(?:"""(?:\\[\s\S]|[^\\])*?(?:"""|\Z)|' r"'''(?:\\[\s\S]|[^\\])*?(?:'''|\Z))"),
+    ('s', r'(?:"""(?:\\[\s\S]|[^\\])*?(?:"""|\Z)|' r"'''(?:\\[\s\S]|[^\\])*?(?:'''|\Z))"),
+    ('s', r'\b[rRbBuUfF]{1,2}(?:' + DQ + '|' + SQ + ')|' + DQ + '|' + SQ),
+    ('f', r'(?:(?<=\bdef )|(?<=\bclass ))\w+|(?<![\w)\]])@[\w.]+'),
+    ('k', words('and as assert async await break class continue def del elif else except finally for from global if '
+                'import in is lambda nonlocal not or pass raise return try while with yield')),
+    ('n', words('True False None NotImplemented Ellipsis') + r'|\b[A-Z][A-Z\d_]+\b'), ('n', NUM),
+    ('f', r'\b[A-Za-z_]\w*(?=\()'), ('n', r'[-+*/%&|^<>=!~]=?'))
+
+JS = c_like('abstract as async await break case catch class const continue debugger declare default delete do else '
+            'enum export extends finally for from function get if implements import in instanceof interface let new of '
+            'private protected public readonly return set static switch throw try type typeof var void while with yield',
+            'true false null undefined NaN Infinity this super',
+            ('s', r'`(?:\\[\s\S]|[^`\\])*(?:`|\Z)'),
+            ('s', r'(?:(?<=[=(,:;!&|?{}\[])|(?<=return)) *'
+                  r'/(?![*/ ])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[dgimsuvy]*'),
+            ('k', r'=>|[=!]==?|&&|\|\||\?\?|[-+*]?=(?!=)'))
+
+GENERIC = c_like('abstract alignas as async auto await bool boolean break byte case catch chan char class const '
+                 'constexpr continue crate default defer delete do double dyn else enum explicit export extends extern '
+                 'final finally float fn for foreach friend func function go goto if impl implements import in inline '
+                 'int interface internal let long loop map match mod move mut namespace new operator override package '
+                 'private protected pub public range readonly ref register return sealed select short signed sizeof '
+                 'static str string struct super switch synchronized template throw throws trait try type typedef '
+                 'typename union unsafe unsigned use using var virtual void volatile where while yield',
+                 'true false null nil None Some Ok Err nullptr NULL this self Self',
+                 ('k', r'(?m:^[ \t]*#[ \t]*(?:include|define|undef|if|ifdef|ifndef|else|elif|endif|pragma|error)\b)'))
+
+CSS = rules(('c', BLOCK + r'|(?<!:)//[^\n]*'), ('s', DQ + '|' + SQ), ('k', r'@[\w-]+|!important|!default'),
+            ('v', r'\$[\w-]+|--[\w-]+'), ('n', r'#[\da-fA-F]{3,8}\b(?=[^{}]*[;,)])'),
+            ('f', r'[.#][A-Za-z_][\w-]*(?=[^;{}]*\{)|\b[\w-]+(?=\()'),
+            ('n', r'(?<![\w-])[a-z-]+(?=\s*:[^{}]*[;}])'), ('n', r'(?<![\w-])-?\d*\.?\d+(?:%|[a-z]+)?'))
+
+XML_TAG = re.compile(r'''(?P<t0></?[\w:.-]+)|(?P<s1>"[^"]*"|'[^']*')|(?P<n2>[\w:.@#-]+(?=\s*=))''')
+XML = rules(('c', r'<!--[\s\S]*?(?:-->|\Z)'), ('s', r'<!\[CDATA\[[\s\S]*?(?:\]\]>|\Z)'),
+            ('k', r'<[?!][^>]*>'), ('TAG', r'''</?[A-Za-z_](?:"[^"]*"|'[^']*'|[^>"'])*>'''), ('n', r'&#?\w+;'))
+
+JSON = rules(('t', r'"(?:\\.|[^"\\\n])*"(?=\s*:)'), ('s', DQ), ('c', BLOCK + r'|//[^\n]*'),
+             ('n', r'\b(?:true|false|null)\b|-?' + NUM))
+YAML = rules(('c', r'(?:(?<=\s)|(?m:^))#[^\n]*'), ('t', r'(?m:(?<=^)|(?<=[\s-]))[\w./$-]+(?=:(?:\s|$))'),
+             ('s', DQ + '|' + SQ), ('n', r'\b(?:true|false|null|yes|no)\b|' + NUM), ('v', r'[&*][\w-]+'))
+INI = rules(('c', r'(?m:^[ \t]*[#;][^\n]*)|(?<=\s)#[^\n]*'), ('f', r'(?m:^[ \t]*\[[^\n]*\])'),
+            ('k', r'(?m:^[ \t]*[\w.\-"]+(?=[ \t]*=))'), ('s', DQ + '|' + SQ), ('n', r'\b(?:true|false)\b|' + NUM))
+SHELL = rules(('c', r'(?:(?<=\s)|(?m:^))#[^\n]*'), ('s', r'"(?:\\[\s\S]|[^"\\])*(?:"|\Z)|' r"'[^']*(?:'|\Z)"),
+              ('v', r'\$(?:\w+|\{[^}\n]*\}|[@*#?$!-])'),
+              ('k', words('if then else elif fi for while until do done case esac in function return local export '
+                          'FROM RUN CMD COPY ADD ENV ARG WORKDIR ENTRYPOINT EXPOSE USER VOLUME LABEL')),
+              ('n', words('echo cd set unset source exit shift read printf test eval exec trap')))
+SQL = rules(('c', r'--[^\n]*|' + BLOCK), ('s', r"'(?:''|[^'])*(?:'|\Z)"),
+            ('k', words('select from where and or not in is as on join left right inner outer full cross group by order '
+                        'having limit offset union all distinct insert into values update set delete create alter drop '
+                        'table index view column constraint primary foreign key references unique default check '
+                        'begin commit rollback with recursive case when then else end exists between like ilike '
+                        'returning cascade function trigger language if replace using asc desc')),
+            ('n', r'\b(?:null|true|false)\b|' + NUM), ('f', r'\b\w+(?=\()'), flags=re.I)
+PO = rules(('c', r'(?m:^#[^\n]*)'), ('k', r'(?m:^(?:msgid_plural|msgid|msgstr|msgctxt)\b(?:\[\d+\])?)'), ('s', DQ))
+MARKDOWN = rules(('s', r'(?m:^```[\s\S]*?(?:^```|\Z))|`[^`\n]+`'), ('n', r'(?m:^#{1,6} [^\n]*)'),
+                 ('v', r'(?m:^\s*(?:[-*+]|\d+\.)(?= ))'), ('s', r'\]\([^)\n]*\)'))
+RUBYISH = rules(('c', r'#[^\n]*'), ('s', DQ + '|' + SQ), ('f', r'(?:(?<=\bdef )|(?<=\bclass )|(?<=\bmodule ))[\w.?!]+'),
+                ('k', words('alias and begin break case class def do else elsif end ensure for if in module next not or '
+                            'redo rescue retry return self super then unless until when while yield require include '
+                            'my our sub use foreach local function')),
+                ('n', r'\b(?:true|false|nil)\b|:\w+|' + NUM), ('v', r'[@$]+\w+'))
+
+LANGUAGES = {
+    PYTHON: 'py pyi pyw', JS: 'js mjs cjs jsx ts tsx mts', XML: 'xml html htm svg xsl xsd vue rng xhtml',
+    CSS: 'css scss sass less', JSON: 'json jsonc webmanifest', YAML: 'yml yaml', INI: 'ini cfg conf toml editorconfig',
+    SHELL: 'sh bash zsh', SQL: 'sql', PO: 'po pot', MARKDOWN: 'md markdown', RUBYISH: 'rb pl pm lua',
+    GENERIC: 'c h cc cpp cxx hpp java kt go rs cs swift php scala dart proto',
+}
+BY_EXT = {ext: lexer for lexer, exts in LANGUAGES.items() for ext in exts.split()}
+BY_NAME = {'dockerfile': SHELL, 'makefile': SHELL, '.bashrc': SHELL, '.gitconfig': INI}
+
+
+def tokenize(text, lexer):
+    for match in lexer.finditer(text):
+        cls = match.lastgroup
+        if cls.startswith('TAG'):
+            for sub in XML_TAG.finditer(text, match.start(), match.end()):
+                yield sub.start(), sub.end(), sub.lastgroup[0]
+        elif match.end() > match.start():
+            yield match.start(), match.end(), cls[0]
+
+
+def highlight(data, path):
+    lines = split_lines(data)
+    out = [(line, []) for line in lines]
+    name = show(path).rsplit('/', 1)[-1].lower()
+    lexer = BY_NAME.get(name) or BY_EXT.get(name.rsplit('.', 1)[-1])
+    if not lexer and data[:2] == b'#!':
+        lexer = PYTHON if b'python' in data[:60] else JS if b'node' in data[:60] else SHELL
+    if not lexer or not lines or len(data) > MAX_HIGHLIGHT:
+        return out
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    for start, end, cls in tokenize('\n'.join(lines), lexer):
+        row = bisect.bisect_right(starts, start) - 1
+        while row < len(lines) and starts[row] < end:
+            a, b = max(start - starts[row], 0), min(end - starts[row], len(lines[row]))
+            if a < b:
+                out[row][1].append((a, b, cls))
+            row += 1
+    return out
+
+
+def render(text, tokens, marks=None):
+    """Escaped HTML for one line, with syntax spans and changed-word marks."""
+    if len(text) > 5000:
+        tokens = []
+    cuts = {0, len(text)}
+    for start, end, *_ in [*tokens, *(marks or [])]:
+        cuts.update((start, end))
+    cuts = sorted(cuts)
+    out, ti, mi, marks = [], 0, 0, marks or []
+    for a, b in zip(cuts, cuts[1:]):
+        while ti < len(tokens) and tokens[ti][1] <= a:
+            ti += 1
+        while mi < len(marks) and marks[mi][1] <= a:
+            mi += 1
+        classes = []
+        if ti < len(tokens) and tokens[ti][0] <= a:
+            classes.append(tokens[ti][2])
+        if mi < len(marks) and marks[mi][0] <= a:
+            classes.append('x')
+            if a == marks[mi][0]:
+                classes.append('xl')
+            if b == marks[mi][1]:
+                classes.append('xr')
+        piece = html.escape(text[a:b], quote=False)
+        out.append(f'<span class="{" ".join(classes)}">{piece}</span>' if classes else piece)
+    return ''.join(out)
+
+
+# ------------------------------------------------------------ persisted choices
+
+class State:
+    """Viewed files and layout preferences, kept between runs."""
+
+    def __init__(self):
+        base = os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state'
+        self.path = Path(base) / 'pretty-diff' / 'state.json'
+        self.lock = threading.Lock()
+
+    def load(self):
+        try:
+            data = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        return {'viewed': data.get('viewed', []), 'prefs': data.get('prefs', {})}
+
+    def update(self, change):
+        with self.lock:
+            data = self.load()
+            if 'key' in change:
+                keys = [key for key in data['viewed'] if key != change['key']]
+                if change.get('viewed'):
+                    keys.append(str(change['key']))
+                data['viewed'] = keys[-10000:]
+            for name in ('view', 'theme'):
+                if name in change:
+                    data['prefs'][name] = str(change[name])
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.path)
+
+
+# ---------------------------------------------------------------------- server
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port, target, first):
+        super().__init__(('127.0.0.1', port), Handler)
+        self.target, self.token, self.state = target, secrets.token_urlsafe(16), State()
+        self.snapshots = {}
+        self.first, self.started = first, time.monotonic()
+        self.url = f'http://127.0.0.1:{self.server_port}/?t={self.token}'
+
+    def snapshot(self, ignore_ws):
+        # the diff computed at startup is still fresh when the browser opens right away
+        first, self.first = self.first, None
+        fresh = first and not ignore_ws and time.monotonic() - self.started < 15
+        snap = first if fresh else Snapshot(self.target, ignore_ws)
+        self.snapshots[snap.id] = snap
+        while len(self.snapshots) > 8:
+            self.snapshots.pop(next(iter(self.snapshots)), None)
+        return snap
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, body, ctype='application/json', code=200):
+        if not isinstance(body, bytes):
+            body = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; "
+                         "script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def handle_request(self, method):
+        url = urlsplit(self.path)
+        query = {name: values[0] for name, values in parse_qs(url.query).items()}
+        # the page exposes source code: only answer the browser tab we opened
+        port = self.server.server_port
+        if self.headers.get('Host') not in (f'127.0.0.1:{port}', f'localhost:{port}') \
+                or not secrets.compare_digest(query.get('t', '').encode(), self.server.token.encode()):
+            return self.reply({'error': 'Forbidden: use the URL printed by pdiff'}, code=403)
+        state = self.server.state
+        if method == 'POST':
+            size = min(int(self.headers.get('Content-Length') or 0), 10_000)
+            state.update(json.loads(self.rfile.read(size)))
+            return self.reply({})
+        if url.path == '/':
+            return self.reply(PAGE, 'text/html; charset=utf-8')
+        if url.path == '/api/diff':
+            snap, saved = self.server.snapshot(query.get('ws') == '1'), state.load()
+            return self.reply({**snap.summary(set(saved['viewed'])), 'prefs': saved['prefs']})
+        snap = self.server.snapshots.get(query.get('id'))
+        if not snap:
+            return self.reply({'error': 'This diff is outdated, reload the page.'}, code=410)
+        file = snap.files[int(query['i'])]
+        if url.path == '/api/file':
+            return self.reply(file.detail())
+        if url.path == '/api/lines':
+            return self.reply(file.context(int(query['a']), int(query['b'])))
+        if url.path == '/api/image':
+            ctype = mimetypes.guess_type(show(file.path))[0]
+            data = file.data('old' if query.get('side') == 'old' else 'new')
+            if data is not None and ctype in IMAGE_TYPES:
+                return self.reply(data, ctype)
+        return self.reply({'error': 'Not found'}, code=404)
+
+    def run(self, method):
+        try:
+            self.handle_request(method)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except PrettyDiffError as error:
+            self.reply({'error': str(error)}, code=500)
+        except (ValueError, KeyError, IndexError) as error:
+            self.reply({'error': f'Bad request: {error!r}'}, code=400)
+
+    def do_GET(self):
+        self.run('GET')
+
+    def do_POST(self):
+        self.run('POST')
+
+
+# ------------------------------------------------------------------------ page
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>pretty diff</title>
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231f883d'/%3E%3Cpath d='M8 3v6M5 6h6M5 12h6' stroke='white' stroke-width='1.8'/%3E%3C/svg%3E">
+<style>
+:root { color-scheme: light;
+  --bg:#fff; --muted-bg:#f6f8fa; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --soft:#d1d9e0b3; --link:#0969da;
+  --hover:#818b981a; --active:#818b9826; --green:#1a7f37; --red:#d1242f; --yellow:#9a6700; --block:#818b981f;
+  --add:#dafbe1; --add-n:#aceebb; --add-x:#aceebb; --del:#ffebe9; --del-n:#ffcecb; --del-x:#ffcecb;
+  --hunk:#ddf4ff; --hunk-n:#b6e3ff;
+  --k:#cf222e; --s:#0a3069; --c:#59636e; --n:#0550ae; --f:#6639ba; --t:#116329; --v:#953800; }
+:root[data-theme=dark] { color-scheme: dark;
+  --bg:#0d1117; --muted-bg:#151b23; --fg:#f0f6fc; --muted:#9198a1; --border:#3d444d; --soft:#3d444db3; --link:#4493f8;
+  --hover:#656c7633; --active:#656c7640; --green:#3fb950; --red:#f85149; --yellow:#d29922; --block:#656c7633;
+  --add:#12261e; --add-n:#1c4428; --add-x:#1f6f37; --del:#25171c; --del-n:#542426; --del-x:#86302f;
+  --hunk:#121d2f; --hunk-n:#0c2d6b;
+  --k:#ff7b72; --s:#a5d6ff; --c:#9198a1; --n:#79c0ff; --f:#d2a8ff; --t:#7ee787; --v:#ffa657; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif }
+button, input { font:inherit; color:inherit }
+button { cursor:pointer }
+svg { fill:currentColor; display:block; flex:none }
+:focus-visible { outline:2px solid var(--link); outline-offset:-2px }
+.mono { font-family:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace; font-size:12px }
+.add-c { color:var(--green); font-weight:600 } .del-c { color:var(--red); font-weight:600 }
+.icon { border:0; background:none; padding:6px; border-radius:6px; color:var(--muted) }
+.icon:hover { background:var(--hover); color:var(--fg) }
+
+#bar { position:sticky; top:0; z-index:20; height:56px; display:flex; align-items:center; gap:12px; padding:0 16px;
+  background:var(--bg); border-bottom:1px solid var(--border); white-space:nowrap }
+#title { display:flex; align-items:center; gap:8px; min-width:0; overflow:hidden }
+#title b { font-size:16px } #title .note { color:var(--muted); overflow:hidden; text-overflow:ellipsis }
+.ref { background:light-dark(#ddf4ff,#121d2f); color:var(--link); padding:2px 6px; border-radius:6px; max-width:320px; overflow:hidden; text-overflow:ellipsis }
+.grow { flex:1 }
+#progress { color:var(--muted); font-size:12px }
+#progress div { height:4px; width:110px; border-radius:4px; background:var(--block); overflow:hidden; margin-top:2px }
+#progress i { display:block; height:100%; background:var(--green) }
+.seg { display:flex; border:1px solid var(--border); border-radius:6px; overflow:hidden }
+.seg button { border:0; background:none; padding:4px 12px; font-size:12px; color:var(--muted) }
+.seg button[aria-pressed=true] { background:var(--active); color:var(--fg); font-weight:600 }
+label.check { display:flex; align-items:center; gap:6px; font-size:12px; cursor:pointer; user-select:none }
+label.check input { margin:0; accent-color:var(--link) }
+
+#layout { display:flex; align-items:flex-start }
+#side { position:sticky; top:56px; width:300px; flex:none; height:calc(100vh - 56px); display:flex; flex-direction:column; padding:16px 0 0 16px }
+body.no-side #side { display:none }
+#filter { width:100%; padding:5px 10px; border:1px solid var(--border); border-radius:6px; background:var(--bg); margin-bottom:8px }
+#tree { overflow:auto; flex:1; padding-bottom:24px }
+#tree ul { list-style:none; margin:0; padding:0 }
+.node { display:flex; align-items:center; gap:6px; width:100%; border:0; background:none; text-align:left; height:30px; padding-right:8px; border-radius:6px }
+.node:hover { background:var(--hover) } .node.current { background:var(--active); box-shadow:inset 3px 0 var(--link) }
+.node span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1 }
+.node.seen span { color:var(--muted) }
+.node .chev { transition:transform .1s; color:var(--muted) } .closed > .node .chev { transform:rotate(-90deg) } .closed > ul { display:none }
+.folder { color:light-dark(#54aeff,#9198a1) }
+.badge { width:14px; height:14px; border:1.5px solid; border-radius:3px; font:700 11px/11px monospace; text-align:center; flex:none }
+.A, .badge.untracked { color:var(--green) } .D { color:var(--red) } .M, .T { color:var(--yellow) } .R, .C { color:var(--muted) }
+
+#files { flex:1; min-width:0; padding:16px }
+.file { border:1px solid var(--border); border-radius:6px; margin-bottom:16px; scroll-margin-top:64px; overflow:clip; content-visibility:auto }
+.head { position:sticky; top:56px; z-index:5; display:flex; align-items:center; gap:8px; padding:5px 12px 5px 8px; background:var(--muted-bg); border-bottom:1px solid var(--border); min-height:42px }
+.file.folded .head { border-bottom-color:transparent } .file.folded .body { display:none } .file.folded .fold svg { transform:rotate(-90deg) }
+.path { overflow-wrap:anywhere; font-weight:600 } .path .from { color:var(--muted); font-weight:400 }
+.tag { font-size:12px; color:var(--muted); border:1px solid var(--border); border-radius:2em; padding:0 8px; white-space:nowrap }
+.stat { display:flex; align-items:center; gap:6px; font-size:12px; white-space:nowrap }
+.blocks { display:flex; gap:1px } .blocks i { width:8px; height:8px; background:var(--block); outline:1px solid var(--soft); outline-offset:-1px }
+.blocks .a { background:#1f883d } .blocks .d { background:#cf222e }
+.viewed { border:1px solid var(--border); border-radius:6px; padding:3px 8px; background:var(--bg) }
+.viewed:has(:checked) { background:light-dark(#ddf4ff,#121d2f); border-color:var(--link) }
+.msg { padding:32px; text-align:center; color:var(--muted) }
+.msg button { border:0; background:none; color:var(--link); font-weight:600; font-size:16px; display:block; margin:0 auto 4px }
+.msg button:hover { text-decoration:underline }
+.images { display:flex; gap:24px; justify-content:center; padding:24px; flex-wrap:wrap; text-align:center }
+.images img { max-width:min(460px,100%); max-height:460px; border:1px solid var(--border); display:block; margin-top:6px;
+  background:repeating-conic-gradient(#8883 0 25%,transparent 0 50%) 0 0/16px 16px }
+
+table { width:100%; border-collapse:collapse; table-layout:fixed }
+td { padding:0; vertical-align:top; line-height:20px }
+col.n { width:50px } .split col.n { width:50px }
+.ln { text-align:right; padding:0 10px; color:var(--muted); user-select:none }
+.ln::before { content:attr(data-n) }
+.code { padding:0 10px 0 22px; position:relative; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4 }
+.code::before { content:attr(data-m); position:absolute; left:8px; user-select:none }
+.add { background:var(--add) } .ln.add { background:var(--add-n); color:var(--fg) }
+.del { background:var(--del) } .ln.del { background:var(--del-n); color:var(--fg) }
+.none { background:var(--muted-bg) }
+.split td:nth-child(3) { border-left:1px solid var(--soft) }
+.split.sel-l td:nth-child(n+3), .split.sel-r td:nth-child(-n+2) { user-select:none }
+.hunk td { background:var(--hunk); color:var(--muted); vertical-align:middle; user-select:none }
+.hunk .code { padding:4px 10px 4px 22px } .hunk .exp { background:var(--hunk-n) }
+.exp button { display:flex; justify-content:center; align-items:center; width:100%; height:28px; border:0; background:none; color:var(--muted) }
+.exp button:hover { background:var(--link); color:#fff } .exp.two button { height:20px }
+.x { background:var(--add-x) } .del .x { background:var(--del-x) }
+.xl { border-radius:3px 0 0 3px } .xr { border-radius:0 3px 3px 0 } .xl.xr { border-radius:3px }
+.k { color:var(--k) } .s { color:var(--s) } .c { color:var(--c) } .n { color:var(--n) } .f { color:var(--f) } .t { color:var(--t) } .v { color:var(--v) }
+.nonl { color:var(--red); user-select:none; margin-left:6px; font-size:11px }
+</style></head><body>
+<div id="bar">
+  <button class="icon" id="toggle-side" title="Toggle file tree" aria-label="Toggle file tree"></button>
+  <div id="title"></div><div class="grow"></div>
+  <div id="totals" class="stat"></div>
+  <div id="progress"></div>
+  <label class="check"><input type="checkbox" id="ws">Hide whitespace</label>
+  <div class="seg"><button data-view="unified">Unified</button><button data-view="split">Split</button></div>
+  <button class="icon" id="theme" title="Toggle light / dark" aria-label="Toggle light / dark"></button>
+</div>
+<div id="layout">
+  <nav id="side"><input id="filter" placeholder="Filter files… (t)" aria-label="Filter files"><div id="tree"></div></nav>
+  <main id="files"><div class="msg">Loading diff…</div></main>
+</div>
+<script>
+'use strict';
+const $ = (sel, el = document) => el.querySelector(sel);
+const token = new URLSearchParams(location.search).get('t');
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const svg = (d, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
+const I = {
+  chev: svg('M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z'),
+  copy: svg('M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z'),
+  check: svg('M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z'),
+  folder: svg('M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z'),
+  up: svg('M8 2.5 12 7l-1.1 1L8.75 5.6V13h-1.5V5.6L5.1 8 4 7Z', 14), down: svg('M8 13.5 4 9l1.1-1 2.15 2.4V3h1.5v7.4L10.9 8 12 9Z', 14),
+  both: svg('M8 0l3.5 4H8.75v3h-1.5V4H4.5ZM8 16l-3.5-4h2.75V9h1.5v3h2.75ZM1 7.25h4v1.5H1ZM11 7.25h4v1.5h-4Z', 14),
+  side: svg('M1.75 1h12.5c.97 0 1.75.78 1.75 1.75v10.5c0 .97-.78 1.75-1.75 1.75H1.75A1.75 1.75 0 0 1 0 13.25V2.75C0 1.78.78 1 1.75 1ZM6 2.5v11h8.25c.14 0 .25-.11.25-.25V2.75a.25.25 0 0 0-.25-.25Z'),
+  theme: svg('M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0Zm0 1.5v13a6.5 6.5 0 0 0 0-13Z'),
+};
+const STEP = 20, LETTER = {A: '+', '?': '+', D: '−', R: '→', C: '→', M: '•', T: '•'};
+let diff, view = 'unified';
+
+const url = (path, params = {}) => `${path}?${new URLSearchParams({t: token, ...params})}`;
+async function api(path, params) {
+  let response;
+  try { response = await fetch(url(path, params)); }
+  catch { throw new Error('pdiff is no longer running. Start it again from the terminal.'); }
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+const save = change => fetch(url('/api/state'), {method: 'POST', body: JSON.stringify(change)}).catch(() => {});
+
+// ---- file contents
+
+function gapBefore(f, i) {
+  const prev = f.hunks[i - 1], start = prev ? prev.n + prev.nl : 1;
+  const end = i < f.hunks.length ? f.hunks[i].n : f.total + 1;
+  return f.total === null ? 0 : Math.max(end - start, 0);
+}
+
+function hunkRow(f, i) {
+  const h = f.hunks[i], gap = gapBefore(f, i);
+  if (h ? (i || h.expanded) && !gap && f.total !== null : !gap) return '';
+  const btn = (how, icon, label) => `<button data-exp="${how}" data-h="${i}" title="${label}" aria-label="${label}">${icon}</button>`;
+  let buttons = '', two = '';
+  if (gap && h && gap <= STEP) buttons = btn('all', I.both, 'Expand all');
+  else if (gap && !h) buttons = btn('down', I.down, 'Expand down');
+  else if (gap && !i) buttons = btn('up', I.up, 'Expand up');
+  else if (gap) { buttons = btn('down', I.down, 'Expand down') + btn('up', I.up, 'Expand up'); two = ' two'; }
+  const text = h ? `@@ -${h.ol ? h.o : h.o - 1},${h.ol} +${h.nl ? h.n : h.n - 1},${h.nl} @@ ${esc(h.s)}` : '';
+  const spans = view === 'split' ? [1, 3] : [2, 1];
+  return `<tr class="hunk"><td class="exp${two}" colspan="${spans[0]}">${buttons}</td><td class="code" colspan="${spans[1]}">${text}</td></tr>`;
+}
+
+const CLS = {'+': 'add', '-': 'del', ' ': ''};
+const code = ([k, , , text, nonl]) => `<td class="code ${CLS[k]}" data-m="${k}">${text || '<br>'}${nonl ? '<span class="nonl" title="No newline at end of file">⊖</span>' : ''}</td>`;
+const num = (n, k) => `<td class="ln ${CLS[k]}" data-n="${n ?? ''}"></td>`;
+
+function rowsHtml(rows) {
+  if (view === 'unified') return rows.map(r => `<tr>${num(r[1], r[0])}${num(r[2], r[0])}${code(r)}</tr>`).join('');
+  const empty = '<td class="ln none"></td><td class="code none"></td>';
+  let out = '', i = 0;
+  while (i < rows.length) {
+    if (rows[i][0] === ' ') {
+      const r = rows[i++];
+      out += `<tr>${num(r[1], ' ')}${code(r)}${num(r[2], ' ')}${code(r)}</tr>`;
+      continue;
+    }
+    const dels = [], adds = [];
+    while (i < rows.length && rows[i][0] === '-') dels.push(rows[i++]);
+    while (i < rows.length && rows[i][0] === '+') adds.push(rows[i++]);
+    for (let j = 0; j < Math.max(dels.length, adds.length); j++) {
+      const d = dels[j], a = adds[j];
+      out += `<tr>${d ? num(d[1], '-') + code(d) : empty}${a ? num(a[2], '+') + code(a) : empty}</tr>`;
+    }
+  }
+  return out;
+}
+
+function renderBody(f) {
+  const body = $('.body', f.el);
+  f.el.style.containIntrinsicSize = `auto ${f.viewed ? 42 : Math.min(f.rows, 3000) * 20 + 100}px`;
+  const msg = text => { body.innerHTML = `<div class="msg">${text}</div>`; };
+  if (f.error) return msg(`${esc(f.error)}`);
+  if (f.image) {
+    const img = (side, label, cls) => `<div class="${cls}">${label}<img alt="${label}" src="${esc(url('/api/image', {id: diff.id, i: f.i, side}))}"></div>`;
+    const isNew = 'A?'.includes(f.status);
+    body.innerHTML = `<div class="images">${isNew ? '' : img('old', 'Before', 'del-c')}${f.status === 'D' ? '' : img('new', isNew ? 'Added' : 'After', 'add-c')}</div>`;
+    return;
+  }
+  if (f.binary) return msg('Binary file not shown.');
+  if (!f.rows) {
+    if (f.status === 'R') return msg('File renamed without changes.');
+    if (f.status === 'C') return msg('File copied without changes.');
+    if (f.mode[0] !== f.mode[1] && f.status === 'M') return msg('File mode changed.');
+    return msg(diff.ws && f.status === 'M' ? 'Only whitespace changes.' : 'Empty file.');
+  }
+  if (f.hold) return msg(`<button data-load>Load diff</button>${f.status === 'D' ? 'This file was deleted.' : 'Large diffs are not rendered by default.'}`);
+  if (!f.hunks) { body.innerHTML = `<div class="msg" style="height:${Math.min(f.rows, 3000) * 20}px">Loading…</div>`; return; }
+  let rows = '';
+  f.hunks.forEach((h, i) => { rows += hunkRow(f, i) + rowsHtml(h.rows); });
+  if (f.total) rows += hunkRow(f, f.hunks.length);
+  const cols = view === 'split' ? '<col class="n"><col><col class="n"><col>' : '<col class="n"><col class="n"><col>';
+  body.innerHTML = `<table class="mono ${view}"><colgroup>${cols}</colgroup><tbody>${rows}</tbody></table>`;
+}
+
+async function load(f) {
+  if (f.hold || f.loading || f.binary || !f.rows) return;
+  f.loading = true;
+  const id = diff.id;
+  try { Object.assign(f, await api('/api/file', {id, i: f.i})); }
+  catch (error) { f.error = error.message; }
+  if (id === diff.id) renderBody(f);
+}
+
+async function expand(f, how, i) {
+  const gap = gapBefore(f, i), prev = f.hunks[i - 1], next = f.hunks[i];
+  const count = how === 'all' ? gap : Math.min(gap, STEP);
+  const first = how === 'down' ? prev.n + prev.nl : next.n - count;
+  const lines = await api('/api/lines', {id: diff.id, i: f.i, a: first, b: first + count - 1});
+  const delta = how === 'down' ? prev.o + prev.ol - prev.n - prev.nl : next.o - next.n;
+  const rows = lines.map((text, k) => [' ', first + k + delta, first + k, text, false]);
+  if (how === 'down') { prev.rows.push(...rows); prev.ol += count; prev.nl += count; }
+  else { next.rows.unshift(...rows); next.o -= count; next.n -= count; next.ol += count; next.nl += count; next.expanded = true; }
+  renderBody(f);
+}
+
+// ---- page
+
+function blocks(f) {
+  const total = f.adds + f.dels, size = Math.min(total, 5);
+  let a = total ? Math.round(f.adds / total * size) : 0;
+  if (f.adds && !a) a = 1;
+  if (f.dels && a === size && size > 1) a--;
+  return [0, 1, 2, 3, 4].map(i => `<i class="${i < a ? 'a' : i < size ? 'd' : ''}"></i>`).join('');
+}
+
+function fileElement(f) {
+  const el = document.createElement('section');
+  el.className = 'file' + (f.viewed ? ' folded' : '');
+  const moved = f.old !== f.path ? `<span class="from">${esc(f.old)} → </span>` : '';
+  const mode = 'MRT'.includes(f.status) && f.mode[0] !== f.mode[1] ? `<span class="tag mono">${f.mode.join(' → ')}</span>` : '';
+  el.innerHTML = `<div class="head"><button class="icon fold" title="Collapse or expand" aria-label="Collapse or expand">${I.chev}</button>
+    <span class="path mono">${moved}${esc(f.path)}</span>
+    <button class="icon copy" title="Copy path" aria-label="Copy path">${I.copy}</button>
+    ${f.status === '?' ? '<span class="tag">Untracked</span>' : ''}${mode}<div class="grow"></div>
+    ${f.binary ? '<span class="tag">Binary</span>' : `<span class="stat" title="${f.adds} additions, ${f.dels} deletions"><span class="add-c">+${f.adds}</span><span class="del-c">−${f.dels}</span><span class="blocks">${blocks(f)}</span></span>`}
+    <label class="check viewed"><input type="checkbox" ${f.viewed ? 'checked' : ''}>Viewed</label></div><div class="body"></div>`;
+  el.file = f; f.el = el;
+  return el;
+}
+
+function buildTree() {
+  const root = {dirs: new Map(), files: []}, wanted = $('#filter').value.trim().toLowerCase();
+  for (const f of diff.files) {
+    const match = f.path.toLowerCase().includes(wanted);
+    f.el.hidden = !match;
+    if (!match) continue;
+    const parts = f.path.split('/');
+    let dir = root;
+    for (const part of parts.slice(0, -1)) {
+      if (!dir.dirs.has(part)) dir.dirs.set(part, {dirs: new Map(), files: []});
+      dir = dir.dirs.get(part);
+    }
+    dir.files.push([parts.at(-1), f]);
+  }
+  const list = (dir, depth) => {
+    const ul = document.createElement('ul'), pad = `padding-left:${8 + depth * 14}px`;
+    for (let [name, sub] of dir.dirs) {
+      while (!sub.files.length && sub.dirs.size === 1) {   // a/b/c on one line when nothing else is in a and b
+        const [[child, next]] = sub.dirs;
+        name += '/' + child; sub = next;
+      }
+      const li = document.createElement('li');
+      li.innerHTML = `<button class="node" style="${pad}" title="${esc(name)}"><i class="chev">${I.chev}</i><i class="folder">${I.folder}</i><span>${esc(name)}</span></button>`;
+      li.firstChild.onclick = () => li.classList.toggle('closed');
+      li.append(list(sub, depth + 1));
+      ul.append(li);
+    }
+    for (const [name, f] of dir.files) {
+      const li = document.createElement('li');
+      li.innerHTML = `<button class="node" style="${pad}" title="${esc(f.path)}"><span>${esc(name)}</span><i class="badge ${f.status === '?' ? 'untracked' : f.status}">${LETTER[f.status] || '•'}</i></button>`;
+      f.node = li.firstChild;
+      f.node.classList.toggle('seen', f.viewed);
+      f.node.onclick = () => { load(f); f.el.scrollIntoView(); };
+      ul.append(li);
+    }
+    return ul;
+  };
+  $('#tree').replaceChildren(wanted && !root.files.length && !root.dirs.size ? 'No matching files' : list(root, 0));
+  markCurrent();
+}
+
+let current;
+function markCurrent() {
+  const shown = diff.files.filter(f => !f.el.hidden);
+  let lo = 0, hi = shown.length - 1;
+  while (lo < hi) {   // last file whose top is above the toolbar
+    const mid = (lo + hi + 1) >> 1;
+    if (shown[mid].el.getBoundingClientRect().top <= 70) lo = mid; else hi = mid - 1;
+  }
+  current?.node?.classList.remove('current');
+  current = shown[lo];
+  current?.node?.classList.add('current');
+  current?.node?.scrollIntoView({block: 'nearest'});
+}
+
+function progress() {
+  const seen = diff.files.filter(f => f.viewed).length, total = diff.files.length;
+  $('#progress').innerHTML = `${seen} / ${total} viewed<div><i style="width:${total ? seen / total * 100 : 0}%"></i></div>`;
+}
+
+function setViewed(f, viewed) {
+  f.viewed = viewed;
+  f.node?.classList.toggle('seen', viewed);
+  const top = f.el.getBoundingClientRect().top;
+  f.el.classList.toggle('folded', viewed);
+  if (viewed && top < 56) f.el.scrollIntoView();   // keep the next file in sight instead of jumping past it
+  save({key: f.key, viewed});
+  progress();
+}
+
+function setView(next) {
+  view = next === 'split' ? 'split' : 'unified';
+  for (const b of document.querySelectorAll('[data-view]')) b.setAttribute('aria-pressed', b.dataset.view === view);
+}
+
+const observer = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) { load(e.target.file); observer.unobserve(e.target); }
+}, {rootMargin: '2000px'});
+
+async function start(ws) {
+  try { diff = await api('/api/diff', {ws: ws ? 1 : 0}); }
+  catch (error) { $('#files').innerHTML = `<div class="msg">${esc(error.message)}</div>`; return; }
+  const {files, prefs} = diff;
+  setView(prefs.view);
+  setTheme(prefs.theme);
+  document.title = `${diff.head} · ${diff.repo}`;
+  $('#title').innerHTML = `<b>${esc(diff.repo)}</b><span class="ref mono">${esc(diff.base)}</span>←<span class="ref mono">${esc(diff.head)}</span><span class="note" title="${esc(diff.note)}">${esc(diff.note)}</span>`;
+  const sum = name => files.reduce((total, f) => total + f[name], 0).toLocaleString('en');
+  $('#totals').innerHTML = `<span>${files.length} file${files.length === 1 ? '' : 's'} changed</span><span class="add-c">+${sum('adds')}</span><span class="del-c">−${sum('dels')}</span>`;
+  observer.disconnect();
+  for (const f of files) { f.hold = f.large || f.status === 'D'; fileElement(f); renderBody(f); }
+  $('#files').replaceChildren(...files.map(f => f.el));
+  if (!files.length) $('#files').innerHTML = '<div class="msg">No changes.</div>';
+  buildTree();
+  progress();
+  files.forEach(f => observer.observe(f.el));
+  if (files.length <= 300) {   // load the rest in the background so that Ctrl+F finds everything
+    const queue = files.slice(), id = diff.id;
+    const worker = async () => { while (queue.length && id === diff.id) await load(queue.shift()); };
+    for (let i = 0; i < 4; i++) worker();
+  }
+}
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+
+setTheme();
+$('#toggle-side').innerHTML = I.side;
+$('#theme').innerHTML = I.theme;
+$('#toggle-side').onclick = () => document.body.classList.toggle('no-side');
+$('#theme').onclick = () => { const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; setTheme(theme); save({theme}); };
+$('#ws').checked = false;
+$('#ws').onchange = e => start(e.target.checked);
+$('#filter').oninput = () => diff && buildTree();
+$('.seg').onclick = e => {
+  const next = e.target.dataset.view;
+  if (!next || next === view || !diff) return;
+  const anchor = current?.el, top = anchor?.getBoundingClientRect().top;
+  setView(next);
+  save({view: next});
+  diff.files.forEach(renderBody);
+  if (anchor && top < 56) anchor.scrollIntoView();
+};
+$('#files').onclick = async e => {
+  const f = e.target.closest('.file')?.file, button = e.target.closest('button');
+  if (!f || !button) return;
+  if (button.matches('.fold')) f.el.classList.toggle('folded');
+  else if (button.matches('.copy')) {
+    await navigator.clipboard.writeText(f.path);
+    button.innerHTML = I.check;
+    setTimeout(() => { button.innerHTML = I.copy; }, 1200);
+  }
+  else if ('load' in button.dataset) { f.hold = false; renderBody(f); load(f); }
+  else if (button.dataset.exp) {
+    button.disabled = true;
+    try { await expand(f, button.dataset.exp, +button.dataset.h); }
+    catch (error) { button.disabled = false; alert(error.message); }
+  }
+};
+$('#files').onchange = e => { if (e.target.closest('.viewed')) setViewed(e.target.closest('.file').file, e.target.checked); };
+$('#files').onmousedown = e => {   // in split view, select text on one side only
+  const cell = e.target.closest('.split td'), table = cell?.closest('table');
+  if (!cell) return;
+  table.classList.toggle('sel-l', cell.cellIndex < 2);
+  table.classList.toggle('sel-r', cell.cellIndex >= 2);
+};
+document.onkeydown = e => {
+  if (e.key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches('input')) { e.preventDefault(); document.body.classList.remove('no-side'); $('#filter').focus(); }
+};
+let ticking = false;
+document.onscroll = () => {
+  if (ticking || !diff) return;
+  ticking = true;
+  requestAnimationFrame(() => { ticking = false; markCurrent(); });
+};
+start(false);
+</script></body></html>
+"""
+
+
+# ------------------------------------------------------------------------- cli
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog='pdiff', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     usage='pdiff [options] [<base> [<head>] | <a>..<b> | <a>...<b>] [-- <path>...]')
+    parser.add_argument('args', nargs='*', help=argparse.SUPPRESS)
+    parser.add_argument('-s', '--staged', '--cached', action='store_true', help='only staged changes')
+    parser.add_argument('-c', '--commit', metavar='REV', help='changes made by a single commit')
+    parser.add_argument('--no-untracked', action='store_true', help='leave untracked files out')
+    parser.add_argument('-p', '--port', type=int, default=0, help='port to listen on (default: any free one)')
+    parser.add_argument('-n', '--no-open', action='store_true', help='print the URL without opening a browser')
+    paths = []
+    if '--' in argv:
+        cut = argv.index('--')
+        argv, paths = argv[:cut], argv[cut + 1:]
+    opts = parser.parse_args(argv)
+    opts.revs, opts.paths, seen_path = [], paths, False
+    for arg in opts.args:       # like git: revisions first, then paths
+        is_rev = '..' in arg and all(resolve(side or 'HEAD') for side in re.split(r'\.{2,3}', arg, maxsplit=1)) \
+            or resolve(arg)
+        if is_rev and not seen_path and len(opts.revs) < 2:
+            opts.revs.append(arg)
+        elif os.path.lexists(arg):
+            opts.paths.append(arg)
+            seen_path = True
+        else:
+            raise PrettyDiffError(f"'{arg}' is neither a revision nor a path in the working tree")
+    if (opts.staged or opts.commit) and opts.revs or opts.staged and opts.commit:
+        raise PrettyDiffError('--staged, --commit and revisions cannot be combined')
+    if len(opts.revs) == 2 and any('..' in rev for rev in opts.revs):
+        raise PrettyDiffError('give either two revisions or one range')
+    return opts
+
+
+def open_browser(url):
+    opener = shutil.which('xdg-open') or (sys.platform == 'darwin' and shutil.which('open'))
+    if opener:      # detached: no browser logs in the terminal, and Ctrl+C does not reach the browser
+        subprocess.Popen([opener, url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+
+
+def main():
+    try:
+        if not {'-h', '--help'} & set(sys.argv[1:]):
+            git('rev-parse', '--show-toplevel')
+        opts = parse_args(sys.argv[1:])
+        target = Target(opts)
+        first = Snapshot(target)
+        if not first.files:
+            hint = '' if opts.revs or opts.commit or opts.staged else \
+                ' To see what a PR would show, give its base branch: pdiff master'
+            print(f'No changes.{hint}')
+            return 0
+        server = Server(opts.port, target, first)
+    except (PrettyDiffError, OSError) as error:
+        print(f'pdiff: {error}', file=sys.stderr)
+        return 1
+    count = len(first.files)
+    print(f'{count} file{"" if count == 1 else "s"} changed  ({first.ends["base"]} <- {first.ends["head"]})')
+    print(f'{server.url}\nPress Ctrl+C to stop.', flush=True)
+    if not opts.no_open:
+        open_browser(server.url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
