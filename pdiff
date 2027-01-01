@@ -3,6 +3,7 @@
 
   pdiff                     uncommitted changes (staged, unstaged and untracked) vs HEAD
   pdiff master              what a PR of the current branch into master would show
+  pdiff master --all        the same plus uncommitted changes: all your work since master
   pdiff master my-branch    same, for another branch (also: master...my-branch)
   pdiff v1..v2              direct comparison of two revisions, no merge base
   pdiff --staged            only what is staged
@@ -124,6 +125,8 @@ class Target:
         start = merge_base(sha_a, sha_b, (a, b)) if dots == '...' else sha_a
         count = int(git_str('rev-list', '--count', f'{start}..{sha_b}'))
         note = f'{count} commit{"" if count == 1 else "s"}'
+        if o.all:
+            return dict(args=[start], base=a, head=head_name, note=note + ' + uncommitted changes', worktree=True)
         return dict(args=[start, sha_b], base=a, head=head_name if b == 'HEAD' else b, note=note, worktree=False)
 
 
@@ -1134,6 +1137,7 @@ def parse_args(argv):
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      usage='pdiff [options] [<base> [<head>] | <a>..<b> | <a>...<b>] [-- <path>...]')
     parser.add_argument('args', nargs='*', help=argparse.SUPPRESS)
+    parser.add_argument('-a', '--all', action='store_true', help='with <base>: include uncommitted changes too')
     parser.add_argument('-s', '--staged', '--cached', action='store_true', help='only staged changes')
     parser.add_argument('-c', '--commit', metavar='REV', help='changes made by a single commit')
     parser.add_argument('--no-untracked', action='store_true', help='leave untracked files out')
@@ -1157,6 +1161,8 @@ def parse_args(argv):
             raise PrettyDiffError(f"'{arg}' is neither a revision nor a path in the working tree")
     if (opts.staged or opts.commit) and opts.revs or opts.staged and opts.commit:
         raise PrettyDiffError('--staged, --commit and revisions cannot be combined')
+    if opts.all and (len(opts.revs) != 1 or '..' in opts.revs[0]):
+        raise PrettyDiffError('--all needs exactly one base revision, for example: pdiff master --all')
     if len(opts.revs) == 2 and any('..' in rev for rev in opts.revs):
         raise PrettyDiffError('give either two revisions or one range')
     return opts
