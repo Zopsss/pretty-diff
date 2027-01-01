@@ -111,3 +111,7 @@ Your layout choices and viewed files are kept in `~/.local/state/giff/state.json
 
 Bug reports and pull requests are welcome. There is nothing to build: everything, including the page itself, is in the
 [`giff`](giff) script. Edit it, then run `./giff` in a repository with some changes.
+
+## License
+
+Giff is released under the [MIT License](LICENSE).
