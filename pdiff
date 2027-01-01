@@ -363,7 +363,11 @@ WORDS = re.compile(r'\w+|\s+|[^\w\s]')
 
 
 def word_marks(rows):
-    """Row index -> changed character ranges, for deletions paired with additions."""
+    """Row index -> changed character ranges, for lines that were edited in place.
+
+    Lines are paired by position, which only means something when a block has as many deletions as
+    additions and most pairs look alike. Otherwise the block was rewritten: no marks, like GitHub.
+    """
     marks, i = {}, 0
     while i < len(rows):
         dels = adds = i
@@ -372,21 +376,27 @@ def word_marks(rows):
         adds = dels
         while adds < len(rows) and rows[adds][0] == '+':
             adds += 1
-        for a, b in zip(range(i, dels), range(dels, adds)):
-            marks[a], marks[b] = changed_ranges(rows[a][3], rows[b][3])
+        if dels - i == adds - dels:
+            pairs = [(a, b, changed_ranges(rows[a][3], rows[b][3]))
+                     for a, b in zip(range(i, dels), range(dels, adds))]
+            edited = [pair for pair in pairs if pair[2]]
+            if len(edited) * 2 > len(pairs):
+                for a, b, ranges in edited:
+                    marks[a], marks[b] = ranges
         i = max(adds, i + 1)
     return marks
 
 
 def changed_ranges(a, b):
-    if a == b or len(a) > 1000 or len(b) > 1000:
-        return [], []
+    """-> (ranges in a, ranges in b), or None when the lines are unrelated"""
+    if len(a) > 1000 or len(b) > 1000:
+        return None
     ta, tb = WORDS.findall(a), WORDS.findall(b)
     matcher = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
     blocks = matcher.get_matching_blocks()
     same = sum(len(w.strip()) for block in blocks for w in ta[block.a:block.a + block.size])
-    if same * 2 < max(len(a.strip()), len(b.strip())) * 0.8:    # unrelated lines: marks would be noise
-        return [], []
+    if same * 2 < max(len(a.strip()), len(b.strip())) * 0.8:
+        return None
 
     def ranges(text, tokens, side):
         offsets = [0]

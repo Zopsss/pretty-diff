@@ -8,7 +8,7 @@ and nothing leaves your machine.
 ## Install
 
 ```bash
-git clone <this repository> pretty-diff
+git clone https://github.com/Zopsss/pretty-diff.git
 ln -s "$PWD/pretty-diff/pdiff" ~/.local/bin/pdiff
 ```
 
