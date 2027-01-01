@@ -13,6 +13,7 @@
 The page is served from 127.0.0.1 until you press Ctrl+C. Reload it to refresh the diff.
 """
 import argparse
+import base64
 import bisect
 import difflib
 import hashlib
@@ -25,9 +26,11 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -686,9 +689,9 @@ class Handler(BaseHTTPRequestHandler):
             size = min(int(self.headers.get('Content-Length') or 0), 10_000)
             body = self.rfile.read(size)
             if url.path == '/api/open':
-                open_in_vscode(*self.requested_file(query))
-            else:
-                state.update(json.loads(body))
+                lines = [int(query[name]) for name in ('a', 'b') if name in query]
+                return self.reply({'highlighted': open_in_vscode(*self.requested_file(query), *lines)})
+            state.update(json.loads(body))
             return self.reply({})
         if url.path == '/':
             return self.reply(PAGE, 'text/html; charset=utf-8')
@@ -735,13 +738,13 @@ PAGE = r"""<!DOCTYPE html>
   --bg:#fff; --muted-bg:#f6f8fa; --fg:#1f2328; --muted:#59636e; --border:#d1d9e0; --soft:#d1d9e0b3; --link:#0969da;
   --hover:#818b981a; --active:#818b9826; --green:#1a7f37; --red:#d1242f; --yellow:#9a6700; --block:#818b981f;
   --add:#dafbe1; --add-n:#aceebb; --add-x:#aceebb; --del:#ffebe9; --del-n:#ffcecb; --del-x:#ffcecb;
-  --hunk:#ddf4ff; --hunk-n:#b6e3ff;
+  --hunk:#ddf4ff; --hunk-n:#b6e3ff; --sel:#eac54f55; --sel-bar:#bf8700;
   --k:#cf222e; --s:#0a3069; --c:#59636e; --n:#0550ae; --f:#6639ba; --t:#116329; --v:#953800; }
 :root[data-theme=dark] { color-scheme: dark;
   --bg:#0d1117; --muted-bg:#151b23; --fg:#f0f6fc; --muted:#9198a1; --border:#3d444d; --soft:#3d444db3; --link:#4493f8;
   --hover:#656c7633; --active:#656c7640; --green:#3fb950; --red:#f85149; --yellow:#d29922; --block:#656c7633;
   --add:#12261e; --add-n:#1c4428; --add-x:#1f6f37; --del:#25171c; --del-n:#542426; --del-x:#86302f;
-  --hunk:#121d2f; --hunk-n:#0c2d6b;
+  --hunk:#121d2f; --hunk-n:#0c2d6b; --sel:#bb800944; --sel-bar:#d29922;
   --k:#ff7b72; --s:#a5d6ff; --c:#9198a1; --n:#79c0ff; --f:#d2a8ff; --t:#7ee787; --v:#ffa657; }
 * { box-sizing:border-box }
 body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif }
@@ -807,6 +810,14 @@ td { padding:0; vertical-align:top; line-height:20px }
 col.n { width:50px } .split col.n { width:50px }
 .ln { text-align:right; padding:0 10px; color:var(--muted); user-select:none }
 .ln::before { content:attr(data-n) }
+.ln:not(.none) { cursor:pointer } .ln:not(.none):hover { color:var(--link) }
+td.ln.sel, td.code.sel { background-image:linear-gradient(var(--sel),var(--sel)) } .ln.sel { color:var(--fg) }
+:not(.ln) + .ln.sel, .ln.sel:first-child { box-shadow:inset 3px 0 var(--sel-bar) }
+body.selecting { user-select:none }
+#menu, #toast { position:fixed; z-index:30; background:var(--bg); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 24px #0005 }
+#menu { padding:6px } #menu button { display:flex; align-items:center; gap:8px; border:0; background:none; padding:6px 10px; border-radius:6px; white-space:nowrap }
+#menu button:hover, #menu button:focus { background:var(--active); outline:0 } #menu button:disabled { color:var(--muted); cursor:default }
+#toast { bottom:20px; left:50%; transform:translateX(-50%); padding:10px 16px; max-width:90vw }
 .code { padding:0 10px 0 22px; position:relative; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4 }
 .code::before { content:attr(data-m); position:absolute; left:8px; user-select:none }
 .add { background:var(--add) } .ln.add { background:var(--add-n); color:var(--fg) }
@@ -836,6 +847,7 @@ col.n { width:50px } .split col.n { width:50px }
   <nav id="side"><input id="filter" placeholder="Filter files… (t)" aria-label="Filter files"><div id="tree"></div></nav>
   <main id="files"><div class="msg">Loading diff…</div></main>
 </div>
+<div id="menu" role="menu" hidden></div><div id="toast" role="status" hidden></div>
 <script>
 'use strict';
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -915,6 +927,7 @@ function rowsHtml(rows) {
 }
 
 function renderBody(f) {
+  if (picked?.f === f) clearPicked();   // its rows are about to be replaced
   const body = $('.body', f.el);
   f.el.style.containIntrinsicSize = `auto ${f.viewed ? 42 : Math.min(f.rows, 3000) * 20 + 100}px`;
   const msg = text => { body.innerHTML = `<div class="msg">${text}</div>`; };
@@ -961,6 +974,99 @@ async function expand(f, how, i) {
   else { next.rows.unshift(...rows); next.o -= count; next.n -= count; next.ol += count; next.nl += count; next.expanded = true; }
   renderBody(f);
 }
+
+// ---- picking lines: click or drag on the line numbers, shift+click to extend
+
+let picked = null, dragging = false;   // {f, side, from, to}: side is 0 or 2 (first column of that half) in split view
+
+const pickable = tr => !tr.classList.contains('hunk');
+const cellsOf = (tr, side) => view === 'split' ? [tr.cells[side], tr.cells[side + 1]] : [...tr.cells];
+
+function pickedRows() {
+  const rows = [...picked.from.parentNode.rows], a = picked.from.rowIndex, b = picked.to.rowIndex;
+  return rows.slice(Math.min(a, b), Math.max(a, b) + 1).filter(pickable);
+}
+
+function clearPicked() {
+  picked?.f.el.querySelectorAll('.sel').forEach(td => td.classList.remove('sel'));
+  picked = null;
+  $('#menu').hidden = true;
+}
+
+function pick(f, td, extend) {
+  const tr = td.parentNode, side = view === 'split' ? (td.cellIndex < 2 ? 0 : 2) : null;
+  const from = extend && picked?.f === f && picked.side === side ? picked.from : tr;
+  clearPicked();
+  picked = {f, side, from, to: tr};
+  for (const row of pickedRows()) for (const cell of cellsOf(row, side)) if (!cell.classList.contains('none')) cell.classList.add('sel');
+}
+
+// Line in the new file, or 0 for a row that only exists in the old one.
+const newLine = (tr, side) => view === 'unified' ? +tr.cells[1].dataset.n
+  : side === 0 && tr.cells[0].classList.contains('del') ? 0 : +tr.cells[2].dataset.n;
+
+function pickedRange() {
+  const rows = pickedRows(), lines = rows.map(tr => newLine(tr, picked.side)).filter(Boolean);
+  if (lines.length) return [lines[0], lines.at(-1)];
+  // only removed lines: go to where they were
+  for (let tr = rows.at(-1); tr; tr = tr.nextElementSibling) if (pickable(tr) && newLine(tr, picked.side)) return [newLine(tr, picked.side)];
+  for (let tr = rows[0]; tr; tr = tr.previousElementSibling) if (pickable(tr) && newLine(tr, picked.side)) return [newLine(tr, picked.side)];
+  return [1];
+}
+
+function showMenu(x, y) {
+  const menu = $('#menu'), {f} = picked, [a, b] = pickedRange();
+  const label = f.status === 'D' ? 'This file was deleted' : !b ? `Open in VS Code where these lines were (line ${a})`
+    : a === b ? `Open line ${a} in VS Code` : `Open lines ${a}–${b} in VS Code`;
+  menu.innerHTML = `<button role="menuitem" ${f.status === 'D' ? 'disabled' : ''}>${I.code}${label}</button>`;
+  menu.hidden = false;
+  menu.style.left = `${Math.min(x, innerWidth - menu.offsetWidth - 8)}px`;
+  menu.style.top = `${Math.min(y, innerHeight - menu.offsetHeight - 8)}px`;
+  menu.firstChild.focus({preventScroll: true});
+  menu.firstChild.onclick = async () => {
+    menu.hidden = true;
+    try {
+      const {highlighted} = await api('/api/open', {id: diff.id, i: f.i, a, ...(b && {b})}, 'POST');
+      if (b > a && !highlighted) toast(`Opened at line ${a}. To get the lines highlighted, run <b class="mono">pdiff --install-vscode</b> once.`);
+    } catch (error) { toast(esc(error.message)); }
+  };
+}
+
+let toastTimer;
+function toast(message) {
+  $('#toast').innerHTML = message;
+  $('#toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 8000);
+}
+
+const numberCell = target => { const td = target.closest?.('td.ln'); return td && !td.classList.contains('none') ? td : null; };
+
+document.addEventListener('mousedown', e => {
+  if (!e.target.closest('#menu')) $('#menu').hidden = true;
+  const td = numberCell(e.target);
+  if (!td || e.button) return;
+  e.preventDefault();
+  getSelection().removeAllRanges();
+  pick(td.closest('.file').file, td, e.shiftKey);
+  dragging = true;
+  document.body.classList.add('selecting');
+});
+document.addEventListener('mouseover', e => {
+  const tr = dragging && picked && e.target.closest?.('tr');
+  if (tr && pickable(tr) && tr.parentNode === picked.from.parentNode) pick(picked.f, tr.cells[picked.side ?? 0], true);
+});
+document.addEventListener('mouseup', () => { dragging = false; document.body.classList.remove('selecting'); });
+document.addEventListener('contextmenu', e => {
+  if (e.target.closest('#menu')) return e.preventDefault();
+  const td = e.target.closest('td'), number = numberCell(e.target);
+  if (number && !td.classList.contains('sel')) pick(td.closest('.file').file, td, false);
+  // with text selected, or elsewhere, keep the browser's own menu and its Copy
+  if (!td?.classList.contains('sel') || !getSelection().isCollapsed) return;
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY);
+});
+addEventListener('blur', () => { $('#menu').hidden = true; });
 
 // ---- page
 
@@ -1140,10 +1246,12 @@ $('#files').onmousedown = e => {   // in split view, select text on one side onl
   table.classList.toggle('sel-r', cell.cellIndex >= 2);
 };
 document.onkeydown = e => {
+  if (e.key === 'Escape') { if ($('#menu').hidden) clearPicked(); else $('#menu').hidden = true; }
   if (e.key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches('input')) { e.preventDefault(); document.body.classList.remove('no-side'); $('#filter').focus(); }
 };
 let ticking = false;
 document.onscroll = () => {
+  $('#menu').hidden = true;
   if (ticking || !diff) return;
   ticking = true;
   requestAnimationFrame(() => { ticking = false; markCurrent(); });
@@ -1165,6 +1273,8 @@ def parse_args(argv):
     parser.add_argument('-c', '--commit', metavar='REV', help='changes made by a single commit')
     parser.add_argument('--no-untracked', action='store_true', help='leave untracked files out')
     parser.add_argument('-p', '--port', type=int, default=0, help='port to listen on (default: any free one)')
+    parser.add_argument('--install-vscode', action='store_true',
+                        help='install the VS Code extension that highlights the lines you selected')
     parser.add_argument('-n', '--no-open', action='store_true', help='print the URL without opening a browser')
     paths = []
     if '--' in argv:
@@ -1200,19 +1310,97 @@ def open_browser(url):
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
 
-def open_in_vscode(snap, file):
+# `code --goto` can only place the cursor. Selecting several lines takes an extension, so pdiff carries this one.
+EXTENSION_ID = 'pretty-diff.pretty-diff'
+EXTENSION_JS = '''const vscode = require('vscode');
+exports.activate = context => context.subscriptions.push(vscode.window.registerUriHandler({
+  async handleUri(uri) {
+    const {path, start, end} = JSON.parse(Buffer.from(uri.query, 'base64url').toString());
+    const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(path));
+    const last = doc.lineAt(Math.min(end, doc.lineCount) - 1), first = Math.min(start - 1, last.lineNumber);
+    const selection = new vscode.Range(first, 0, last.lineNumber, last.text.length);
+    await vscode.window.showTextDocument(doc, {preview: false, selection});
+  },
+}));
+'''
+EXTENSION_FILES = {
+    'extension/extension.js': EXTENSION_JS,
+    'extension/package.json': json.dumps({
+        'name': 'pretty-diff', 'publisher': 'pretty-diff', 'displayName': 'pretty diff', 'version': '1.0.0',
+        'description': 'Selects the lines picked in pretty diff.', 'engines': {'vscode': '^1.75.0'},
+        'main': './extension.js', 'activationEvents': ['onUri']}),
+    'extension.vsixmanifest': '''<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+<Metadata><Identity Language="en-US" Id="pretty-diff" Version="1.0.0" Publisher="pretty-diff"/>
+<DisplayName>pretty diff</DisplayName><Description>Selects the lines picked in pretty diff.</Description></Metadata>
+<Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Dependencies/>
+<Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets>
+</PackageManifest>''',
+    '[Content_Types].xml': '''<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension=".json" ContentType="application/json"/><Default Extension=".js" ContentType="text/javascript"/>
+<Default Extension=".vsixmanifest" ContentType="text/xml"/></Types>''',
+}
+
+
+def find_editor():
+    """-> (command, URL scheme, extensions folder)"""
+    for name, scheme, folder in (('code', 'vscode', '.vscode'), ('codium', 'vscodium', '.vscode-oss')):
+        if command := shutil.which(name):
+            return command, scheme, Path(os.environ.get('VSCODE_EXTENSIONS') or Path.home() / folder / 'extensions')
+    raise PrettyDiffError("VS Code's \"code\" command was not found on your PATH.")
+
+
+def has_extension(folder):
+    try:
+        installed = json.loads((folder / 'extensions.json').read_text())
+        return any(item['identifier']['id'] == EXTENSION_ID for item in installed)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def install_extension():
+    command, _scheme, _folder = find_editor()
+    with tempfile.TemporaryDirectory() as folder:
+        package = os.path.join(folder, 'pretty-diff.vsix')
+        with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name, content in EXTENSION_FILES.items():
+                archive.writestr(name, content)
+        proc = subprocess.run([command, '--install-extension', package, '--force'],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if proc.returncode:
+        raise PrettyDiffError('could not install the extension:\n' + proc.stdout.decode(errors='replace').strip())
+    print('Extension installed. The first time you open selected lines, VS Code asks for permission:\n'
+          'tick "Do not ask me again for this extension", then click Open.')
+
+
+def open_in_vscode(snap, file, first=None, last=None):
+    """Open a file, with lines `first` to `last` selected if given. -> whether they get selected"""
     path = os.path.join(os.fsencode(snap.root), file.path)
     if not os.path.isfile(path):
         raise PrettyDiffError(f'{show(file.path)} does not exist in your working tree.')
-    editor = shutil.which('code') or shutil.which('codium')
-    if not editor:
-        raise PrettyDiffError("VS Code's \"code\" command was not found on your PATH.")
-    subprocess.Popen([editor, '--goto', path + b':%d' % file.first_change], stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    editor, scheme, extensions = find_editor()
+    # opening the file first brings up the window of its project, and is the fallback without the extension
+    commands = [[editor, '--goto', path + b':%d' % (first or file.first_change)]]
+    select = bool(last) and has_extension(extensions)
+    if select:
+        request = json.dumps({'path': show(path), 'start': first, 'end': last}).encode()
+        query = base64.urlsafe_b64encode(request).decode().rstrip('=')
+        commands.append([editor, '--open-url', f'{scheme}://{EXTENSION_ID}/open?{query}'])
+
+    def launch():
+        for command in commands:
+            subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, start_new_session=True)
+    threading.Thread(target=launch, daemon=True).start()
+    return select
 
 
 def main():
     try:
+        if sys.argv[1:] == ['--install-vscode']:
+            install_extension()
+            return 0
         if not {'-h', '--help'} & set(sys.argv[1:]):
             git('rev-parse', '--show-toplevel')
         opts = parse_args(sys.argv[1:])

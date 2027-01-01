@@ -14,6 +14,15 @@ ln -s "$PWD/pretty-diff/pdiff" ~/.local/bin/pdiff
 
 You need Python 3, git and a recent browser. Tested on Linux with Python 3.12 and git 2.43.
 
+To have the lines you select highlighted in VS Code, and not just opened at the first one, install the small extension
+that comes with the script:
+
+```bash
+pdiff --install-vscode
+```
+
+VS Code asks for permission the first time. Tick "Do not ask me again for this extension".
+
 ## Usage
 
 | Command | Shows |
@@ -36,6 +45,8 @@ Reload the page to refresh the diff. Press Ctrl+C in the terminal to stop. See `
 - "Viewed" checkboxes, remembered between runs and reset when the file changes
 - Expandable context around each change
 - "Open in VS Code" button on each file, which jumps to the first change (needs the `code` command)
+- Line selection: click or drag on the line numbers, or shift+click to extend, then right-click to open those
+  lines in VS Code. Esc clears the selection.
 - "Hide whitespace" option
 - Before/after view for images
 - Light and dark themes
