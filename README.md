@@ -35,6 +35,7 @@ Reload the page to refresh the diff. Press Ctrl+C in the terminal to stop. See `
 - File tree with a filter (press `t`)
 - "Viewed" checkboxes, remembered between runs and reset when the file changes
 - Expandable context around each change
+- "Open in VS Code" button on each file, which jumps to the first change (needs the `code` command)
 - "Hide whitespace" option
 - Before/after view for images
 - Light and dark themes
