@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""pretty diff - view a git diff in the browser, laid out like GitHub's "Files changed" tab.
+"""Giff - a git-diff(1) that thinks it's a pull request.
 
-  pdiff                     uncommitted changes (staged, unstaged and untracked) vs HEAD
-  pdiff master              what a PR of the current branch into master would show
-  pdiff master --all        the same plus uncommitted changes: all your work since master
-  pdiff master my-branch    same, for another branch (also: master...my-branch)
-  pdiff v1..v2              direct comparison of two revisions, no merge base
-  pdiff --staged            only what is staged
-  pdiff -c HEAD~2           a single commit
-  pdiff master -- addons/sale   limit any of the above to some paths
+Shows a git diff in the browser, laid out like GitHub's "Files changed" tab.
+
+  giff                     uncommitted changes (staged, unstaged and untracked) vs HEAD
+  giff master              what a PR of the current branch into master would show
+  giff master --all        the same plus uncommitted changes: all your work since master
+  giff master my-branch    same, for another branch (also: master...my-branch)
+  giff v1..v2              direct comparison of two revisions, no merge base
+  giff --staged            only what is staged
+  giff -c HEAD~2           a single commit
+  giff master -- addons/sale   limit any of the above to some paths
 
 The page is served from 127.0.0.1 until you press Ctrl+C. Reload it to refresh the diff.
 """
@@ -43,7 +45,7 @@ IMAGE_TYPES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/x-ic
                'image/vnd.microsoft.icon', 'image/bmp', 'image/avif'}
 
 
-class PrettyDiffError(Exception):
+class GiffError(Exception):
     pass
 
 
@@ -54,7 +56,7 @@ def git(*args, check=True):
     proc = subprocess.run(['git', '-c', 'core.quotePath=false', *args],
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if proc.returncode and check:
-        raise PrettyDiffError(proc.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
+        raise GiffError(proc.stderr.decode(errors='replace').strip() or f'git {args[0]} failed')
     return proc.stdout if not proc.returncode else None
 
 
@@ -71,7 +73,7 @@ def resolve(rev):
 def must_resolve(rev):
     sha = resolve(rev)
     if not sha:
-        raise PrettyDiffError(f'unknown revision: {rev}')
+        raise GiffError(f'unknown revision: {rev}')
     return sha
 
 
@@ -82,7 +84,7 @@ def empty_tree():
 def merge_base(a, b, names):
     base = git_str('merge-base', a, b, check=False)
     if not base:
-        raise PrettyDiffError(f'{names[0]} and {names[1]} have no common history (try {names[0]}..{names[1]})')
+        raise GiffError(f'{names[0]} and {names[1]} have no common history (try {names[0]}..{names[1]})')
     return base
 
 
@@ -600,7 +602,7 @@ class State:
 
     def __init__(self):
         base = os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state'
-        self.path = Path(base) / 'pretty-diff' / 'state.json'
+        self.path = Path(base) / 'giff' / 'state.json'
         self.lock = threading.Lock()
 
     def load(self):
@@ -673,7 +675,7 @@ class Handler(BaseHTTPRequestHandler):
     def requested_file(self, query):
         snap = self.server.snapshots.get(query.get('id'))
         if not snap:
-            raise PrettyDiffError('This diff is outdated, reload the page.')
+            raise GiffError('This diff is outdated, reload the page.')
         return snap, snap.files[int(query['i'])]
 
     def handle_request(self, method):
@@ -683,7 +685,7 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_port
         if self.headers.get('Host') not in (f'127.0.0.1:{port}', f'localhost:{port}') \
                 or not secrets.compare_digest(query.get('t', '').encode(), self.server.token.encode()):
-            return self.reply({'error': 'Forbidden: use the URL printed by pdiff'}, code=403)
+            return self.reply({'error': 'Forbidden: use the URL printed by giff'}, code=403)
         state = self.server.state
         if method == 'POST':
             size = min(int(self.headers.get('Content-Length') or 0), 10_000)
@@ -715,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_request(method)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except PrettyDiffError as error:
+        except GiffError as error:
             self.reply({'error': str(error)}, code=500)
         except (ValueError, KeyError, IndexError) as error:
             self.reply({'error': f'Bad request: {error!r}'}, code=400)
@@ -730,7 +732,7 @@ class Handler(BaseHTTPRequestHandler):
 # ------------------------------------------------------------------------ page
 
 PAGE = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><title>pretty diff</title>
+<html lang="en"><head><meta charset="utf-8"><title>Giff</title>
 <meta name="viewport" content="width=device-width">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231f883d'/%3E%3Cpath d='M8 3v6M5 6h6M5 12h6' stroke='white' stroke-width='1.8'/%3E%3C/svg%3E">
 <style>
@@ -872,7 +874,7 @@ const url = (path, params = {}) => `${path}?${new URLSearchParams({t: token, ...
 async function api(path, params, method = 'GET') {
   let response;
   try { response = await fetch(url(path, params), {method}); }
-  catch { throw new Error('pdiff is no longer running. Start it again from the terminal.'); }
+  catch { throw new Error('giff is no longer running. Start it again from the terminal.'); }
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
   return data;
@@ -1027,7 +1029,7 @@ function showMenu(x, y) {
     menu.hidden = true;
     try {
       const {highlighted} = await api('/api/open', {id: diff.id, i: f.i, a, ...(b && {b})}, 'POST');
-      if (b > a && !highlighted) toast(`Opened at line ${a}. To get the lines highlighted, run <b class="mono">pdiff --install-vscode</b> once.`);
+      if (b > a && !highlighted) toast(`Opened at line ${a}. To get the lines highlighted, run <b class="mono">giff --install-vscode</b> once.`);
     } catch (error) { toast(esc(error.message)); }
   };
 }
@@ -1264,9 +1266,9 @@ start(false);
 # ------------------------------------------------------------------------- cli
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(prog='pdiff', description=__doc__,
+    parser = argparse.ArgumentParser(prog='giff', description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
-                                     usage='pdiff [options] [<base> [<head>] | <a>..<b> | <a>...<b>] [-- <path>...]')
+                                     usage='giff [options] [<base> [<head>] | <a>..<b> | <a>...<b>] [-- <path>...]')
     parser.add_argument('args', nargs='*', help=argparse.SUPPRESS)
     parser.add_argument('-a', '--all', action='store_true', help='with <base>: include uncommitted changes too')
     parser.add_argument('-s', '--staged', '--cached', action='store_true', help='only staged changes')
@@ -1291,13 +1293,13 @@ def parse_args(argv):
             opts.paths.append(arg)
             seen_path = True
         else:
-            raise PrettyDiffError(f"'{arg}' is neither a revision nor a path in the working tree")
+            raise GiffError(f"'{arg}' is neither a revision nor a path in the working tree")
     if (opts.staged or opts.commit) and opts.revs or opts.staged and opts.commit:
-        raise PrettyDiffError('--staged, --commit and revisions cannot be combined')
+        raise GiffError('--staged, --commit and revisions cannot be combined')
     if opts.all and (len(opts.revs) != 1 or '..' in opts.revs[0]):
-        raise PrettyDiffError('--all needs exactly one base revision, for example: pdiff master --all')
+        raise GiffError('--all needs exactly one base revision, for example: giff master --all')
     if len(opts.revs) == 2 and any('..' in rev for rev in opts.revs):
-        raise PrettyDiffError('give either two revisions or one range')
+        raise GiffError('give either two revisions or one range')
     return opts
 
 
@@ -1310,8 +1312,8 @@ def open_browser(url):
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
 
-# `code --goto` can only place the cursor. Selecting several lines takes an extension, so pdiff carries this one.
-EXTENSION_ID = 'pretty-diff.pretty-diff'
+# `code --goto` can only place the cursor. Selecting several lines takes an extension, so giff carries this one.
+EXTENSION_ID = 'giff.giff'
 EXTENSION_JS = '''const vscode = require('vscode');
 exports.activate = context => context.subscriptions.push(vscode.window.registerUriHandler({
   async handleUri(uri) {
@@ -1326,13 +1328,13 @@ exports.activate = context => context.subscriptions.push(vscode.window.registerU
 EXTENSION_FILES = {
     'extension/extension.js': EXTENSION_JS,
     'extension/package.json': json.dumps({
-        'name': 'pretty-diff', 'publisher': 'pretty-diff', 'displayName': 'pretty diff', 'version': '1.0.0',
-        'description': 'Selects the lines picked in pretty diff.', 'engines': {'vscode': '^1.75.0'},
+        'name': 'giff', 'publisher': 'giff', 'displayName': 'Giff', 'version': '1.0.0',
+        'description': 'Selects the lines picked in Giff.', 'engines': {'vscode': '^1.75.0'},
         'main': './extension.js', 'activationEvents': ['onUri']}),
     'extension.vsixmanifest': '''<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
-<Metadata><Identity Language="en-US" Id="pretty-diff" Version="1.0.0" Publisher="pretty-diff"/>
-<DisplayName>pretty diff</DisplayName><Description>Selects the lines picked in pretty diff.</Description></Metadata>
+<Metadata><Identity Language="en-US" Id="giff" Version="1.0.0" Publisher="giff"/>
+<DisplayName>Giff</DisplayName><Description>Selects the lines picked in Giff.</Description></Metadata>
 <Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation><Dependencies/>
 <Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets>
 </PackageManifest>''',
@@ -1348,7 +1350,7 @@ def find_editor():
     for name, scheme, folder in (('code', 'vscode', '.vscode'), ('codium', 'vscodium', '.vscode-oss')):
         if command := shutil.which(name):
             return command, scheme, Path(os.environ.get('VSCODE_EXTENSIONS') or Path.home() / folder / 'extensions')
-    raise PrettyDiffError("VS Code's \"code\" command was not found on your PATH.")
+    raise GiffError("VS Code's \"code\" command was not found on your PATH.")
 
 
 def has_extension(folder):
@@ -1362,14 +1364,14 @@ def has_extension(folder):
 def install_extension():
     command, _scheme, _folder = find_editor()
     with tempfile.TemporaryDirectory() as folder:
-        package = os.path.join(folder, 'pretty-diff.vsix')
+        package = os.path.join(folder, 'giff.vsix')
         with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
             for name, content in EXTENSION_FILES.items():
                 archive.writestr(name, content)
         proc = subprocess.run([command, '--install-extension', package, '--force'],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if proc.returncode:
-        raise PrettyDiffError('could not install the extension:\n' + proc.stdout.decode(errors='replace').strip())
+        raise GiffError('could not install the extension:\n' + proc.stdout.decode(errors='replace').strip())
     print('Extension installed. The first time you open selected lines, VS Code asks for permission:\n'
           'tick "Do not ask me again for this extension", then click Open.')
 
@@ -1378,7 +1380,7 @@ def open_in_vscode(snap, file, first=None, last=None):
     """Open a file, with lines `first` to `last` selected if given. -> whether they get selected"""
     path = os.path.join(os.fsencode(snap.root), file.path)
     if not os.path.isfile(path):
-        raise PrettyDiffError(f'{show(file.path)} does not exist in your working tree.')
+        raise GiffError(f'{show(file.path)} does not exist in your working tree.')
     editor, scheme, extensions = find_editor()
     # opening the file first brings up the window of its project, and is the fallback without the extension
     commands = [[editor, '--goto', path + b':%d' % (first or file.first_change)]]
@@ -1408,12 +1410,12 @@ def main():
         first = Snapshot(target)
         if not first.files:
             hint = '' if opts.revs or opts.commit or opts.staged else \
-                ' To see what a PR would show, give its base branch: pdiff master'
+                ' To see what a PR would show, give its base branch: giff master'
             print(f'No changes.{hint}')
             return 0
         server = Server(opts.port, target, first)
-    except (PrettyDiffError, OSError) as error:
-        print(f'pdiff: {error}', file=sys.stderr)
+    except (GiffError, OSError) as error:
+        print(f'giff: {error}', file=sys.stderr)
         return 1
     count = len(first.files)
     print(f'{count} file{"" if count == 1 else "s"} changed  ({first.ends["base"]} <- {first.ends["head"]})')
